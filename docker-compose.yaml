@@ -1,0 +1,40 @@
+---
+services:
+  odoo:
+    image: heptacom-odoo:19.0
+    container_name: odoo
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8069:8069"
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_USER=odoo
+      - DB_PASSWORD=odoo
+      - DB_NAME=odoo
+    depends_on:
+      - db
+    networks:
+      - odoo
+    volumes:
+      - odoo_filestore:/var/lib/odoo
+
+  db:
+    image: postgres:18
+    container_name: db
+    environment:
+      - POSTGRES_DB=odoo
+      - POSTGRES_USER=odoo
+      - POSTGRES_PASSWORD=odoo
+    networks:
+      - odoo
+    volumes:
+      - odoo-db-data:/var/lib/postgresql
+
+networks:
+  odoo:
+volumes:
+  odoo-db-data:
+  odoo_filestore:

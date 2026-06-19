@@ -1,0 +1,16 @@
+.gitmodules
+.gitignore
+.git
+.idea
+setup.cfg
+setup.py
+ruff.toml
+README.md
+odoo.conf.example
+MANIFEST.in
+bitbucket-pipelines.yml
+docker-compose.yaml
+.weblate.json
+infra
+playwright
+test-results

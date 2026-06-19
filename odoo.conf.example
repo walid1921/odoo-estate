@@ -1,0 +1,13 @@
+[options]
+addons_path = ./addons/community,./addons/enterprise,./addons/custom
+admin_passwd = admin
+db_app_name = odoo-{pid}
+db_host = 127.0.0.1
+db_name = //TEMPLATE//-odoo
+db_password =
+db_port = None
+db_user = root
+http_enable = True
+http_interface = 0.0.0.0
+http_port = 8069
+list_db = True # TODO: Set to False in production

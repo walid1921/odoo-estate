@@ -1,0 +1,3 @@
+<odoo>
+    <menuitem id="estate_menu_root" name="Estate" sequence="10"/>
+</odoo>

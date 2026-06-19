@@ -1,0 +1,9 @@
+[submodule "addons/community"]
+	path = addons/community
+	url = git@bitbucket.org:kskagentur/odoo-community-mirror.git
+[submodule "addons/enterprise"]
+	path = addons/enterprise
+	url = git@bitbucket.org:kskagentur/odoo-enterprise-mirror.git
+[submodule "odoo"]
+	path = odoo
+	url = git@bitbucket.org:kskagentur/odoo-core-mirror.git

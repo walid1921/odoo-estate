@@ -1,0 +1,355 @@
+image: ghcr.io/wimwenigerkind/debian-slim:latest
+
+definitions:
+  caches:
+    buildx: /buildx
+    pip: ~/.cache/pip
+    git-modules: .git/modules
+  services:
+    postgres:
+      image: postgres:18-alpine
+      variables:
+        POSTGRES_DB: odoo
+        POSTGRES_USER: odoo
+        POSTGRES_PASSWORD: odoo
+    docker:
+      memory: 24576
+  steps:
+    - step: &default
+        clone:
+          depth: 1
+
+    - step:
+        script: &terraformInit |
+          ssh-keyscan -H ${TF_VAR_DOCKER_HOST_IP} >> ~/.ssh/known_hosts
+          cd ./infra
+          terraform init -backend-config="bucket=${TF_S3_BUCKET}" -backend-config="key=terraform/tweecore/${BITBUCKET_REPO_SLUG}/terraform.tfstate"
+
+    - step:
+        script: &terraformSelectWorkspaceEnvironment |
+          terraform workspace select -or-create ${BITBUCKET_DEPLOYMENT_ENVIRONMENT}
+
+    - step:
+        script: &terraformSelectWorkspaceGlobal |
+          terraform workspace select -or-create global
+
+    - step:
+        script: &registryImageSlug |
+          export TF_VAR_DOCKER_REGISTRY="${TF_VAR_DOCKER_REGISTRY:-registry.heptacom.de}"
+          export REGISTRY_IMAGE_SLUG="${REGISTRY_IMAGE_SLUG:-${DOCKER_REGISTRY_PROJECT_TWEECORE_ODOO}/${BITBUCKET_REPO_SLUG}}"
+
+    - step: &stepTerraformValidate
+        name: Terraform Validate
+        image: tweecore/pipeline-terraform:latest
+        condition:
+          changesets:
+            includePaths:
+              - "infra/**"
+              - "bitbucket-pipelines.yml"
+        script:
+          - *terraformInit
+          - terraform validate
+
+    - step: &stepTerraformEnvironmentPlan
+        name: Terraform Environment Plan
+        image: tweecore/pipeline-terraform:latest
+        script:
+          - *terraformInit
+          - *registryImageSlug
+          - export TF_VAR_DOCKER_ODOO_IMAGE="${TF_VAR_DOCKER_REGISTRY}/${REGISTRY_IMAGE_SLUG}:${BITBUCKET_BRANCH}"
+          - *terraformSelectWorkspaceEnvironment
+          - terraform state rm 'data.cloudflare_zones.main' 2>/dev/null || true
+          - terraform plan -out=tfplan -target=module.docker
+        artifacts:
+          - infra/tfplan
+
+    - step: &stepTerraformEnvironmentApply
+        name: Terraform Environment Apply
+        image: tweecore/pipeline-terraform:latest
+        script:
+          - *terraformInit
+          - *registryImageSlug
+          - export TF_VAR_DOCKER_ODOO_IMAGE="${TF_VAR_DOCKER_REGISTRY}/${REGISTRY_IMAGE_SLUG}:${BITBUCKET_BRANCH}"
+          - *terraformSelectWorkspaceEnvironment
+          - terraform apply tfplan
+
+    - step: &stepTerraformGlobalPlan
+        name: Terraform Global Plan
+        image: tweecore/pipeline-terraform:latest
+        script:
+          - *terraformInit
+          - *terraformSelectWorkspaceGlobal
+          - terraform state rm 'data.cloudflare_zones.main' 2>/dev/null || true
+          - terraform plan -out=tfplan -target=module.global
+        artifacts:
+          - infra/tfplan
+
+    - step: &stepTerraformGlobalApply
+        name: Terraform Global Apply
+        image: tweecore/pipeline-terraform:latest
+        script:
+          - *terraformInit
+          - *terraformSelectWorkspaceGlobal
+          - terraform apply tfplan
+
+    - step:
+        script: &dockerRegistryLogin |
+          echo ${TF_VAR_DOCKER_REGISTRY_PASSWORD} | docker login "${TF_VAR_DOCKER_REGISTRY}" --username "${TF_VAR_DOCKER_REGISTRY_USER}" --password-stdin
+
+    - step:
+        script: &dockerImageVersion |
+          if [ -z ${BITBUCKET_TAG+x} ]; then
+            VERSION_TAG="${BITBUCKET_BRANCH}"
+          else
+            VERSION_TAG="${BITBUCKET_TAG}"
+          fi
+          export VERSION="${VERSION_TAG/\//-}"
+
+    - step:
+        script: &submoduleInit |
+          git config --global protocol.version 2
+          git submodule update --init --recursive --depth=1 --jobs=4
+          echo "=== submodule cache size ==="
+          du -sh .git/modules/* 2>/dev/null || true
+
+    - step:
+        script: &prepareDockerContext |
+          mkdir -p artifacts/build/deploy-${BITBUCKET_COMMIT}
+          git archive ${BITBUCKET_COMMIT} | tar -x -C artifacts/build/deploy-${BITBUCKET_COMMIT}
+          (cd addons/community && git archive HEAD | tar -x -C ../../artifacts/build/deploy-${BITBUCKET_COMMIT}/addons/community)
+          (cd addons/enterprise && git archive HEAD | tar -x -C ../../artifacts/build/deploy-${BITBUCKET_COMMIT}/addons/enterprise)
+          (cd odoo && git archive HEAD | tar -x -C ../artifacts/build/deploy-${BITBUCKET_COMMIT}/odoo)
+          cp -r addons/custom/. artifacts/build/deploy-${BITBUCKET_COMMIT}/addons/custom/
+
+    - step:
+        script: &dockerBuildxSetup |
+          docker buildx create --name builder --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+    - step:
+        script: &dockerBuildImage |
+          echo "${BITBUCKET_PACKAGES_TOKEN}" | docker login crg.apkg.io --username "${BITBUCKET_PACKAGES_USERNAME}" --password-stdin
+          BUILD_CACHE_REF="crg.apkg.io/${BITBUCKET_WORKSPACE}/${BITBUCKET_REPO_SLUG}-buildcache:${BITBUCKET_BRANCH/\//-}"
+          docker buildx build artifacts/build/deploy-${BITBUCKET_COMMIT} \
+          --file artifacts/build/deploy-${BITBUCKET_COMMIT}/Dockerfile \
+          --tag "${TF_VAR_DOCKER_REGISTRY}/${REGISTRY_IMAGE_SLUG}:${VERSION}" \
+          --cache-to "type=registry,mode=max,image-manifest=true,oci-mediatypes=true,ref=${BUILD_CACHE_REF}" \
+          --cache-from "type=registry,ref=${BUILD_CACHE_REF}" \
+          --push
+
+    - step: &stepBuildAndPushImages
+        image: ghcr.io/wimwenigerkind/debian-docker:latest
+        condition:
+          changesets:
+            includePaths:
+              - "addons/**"
+              - "odoo/**"
+              - "Dockerfile"
+              - "entrypoint.sh"
+              - "requirements.txt"
+              - "bin/**"
+              - ".dockerignore"
+              - "odoo-bin"
+              - "bitbucket-pipelines.yml"
+        size: 8x
+        runtime:
+          cloud:
+            version: 3
+        name: Build and Push Docker Image
+        script:
+          - *registryImageSlug
+          - *submoduleInit
+          - *prepareDockerContext
+          - *dockerRegistryLogin
+          - *dockerImageVersion
+          - *dockerBuildxSetup
+          - *dockerBuildImage
+        services:
+          - docker
+        caches:
+          - buildx
+          - git-modules
+
+    - step: &stepFixAndCommit
+        name: Fix and Commit
+        <<: *default
+        image: tweecore/pipeline-odoo-19-lint:py313-latest
+        caches:
+          - pip
+        script:
+          - make lint-fix
+          - |
+              if [[ $(git add -A -n | wc -l) -ne 0 ]]; then
+                  git add -A
+                  git commit -m "$ ruff check ./addons/custom --fix"
+              fi
+          - |
+              if [[ $(git rev-parse HEAD) != $(git rev-parse "${BITBUCKET_COMMIT}") ]]; then
+                  echo "Changes get pushed, new pipeline will run later see"
+                  echo "https://bitbucket.org/${BITBUCKET_REPO_FULL_NAME}/commits/"$(git rev-parse HEAD)
+                  git push
+                  exit 1
+              fi
+
+    - step: &stepRuffCheck
+        name: Ruff Check
+        image: tweecore/pipeline-odoo-19-lint:py313-latest
+        caches:
+          - pip
+        script:
+          - make lint-fix
+        artifacts:
+          - test-reports/**
+
+    - step: &stepOdooSmokeTest
+        name: Odoo Smoke Test
+        image: ghcr.io/wimwenigerkind/odoo-smoke:latest
+        condition:
+          changesets:
+            includePaths:
+              - "addons/**"
+              - "odoo/**"
+              - "entrypoint.sh"
+              - "requirements.txt"
+              - "bin/**"
+              - "odoo-bin"
+              - "bitbucket-pipelines.yml"
+              - ".gitignore"
+        caches:
+          - pip
+          - git-modules
+        services:
+          - postgres
+        script:
+          - *submoduleInit
+          - grep -v "^lxml" requirements.txt | grep -v "^lxml-html-clean" > /tmp/requirements-no-lxml.txt
+          - pip install -r /tmp/requirements-no-lxml.txt
+          - pip install lxml-html-clean
+          - export DB_HOST=127.0.0.1 DB_NAME=odoo DB_USER=odoo DB_PASSWORD=odoo
+          - chmod +x entrypoint.sh bin/*.sh
+          - export ODOO_EXTRA_ARGS="-i $(./bin/list-custom-addons.sh) --stop-after-init"
+          - ./entrypoint.sh
+
+    - step: &stepSubmoduleUpdate
+        name: Submodule Update
+        image: tweecore/pipeline-make:latest
+        <<: *default
+        script:
+          - |
+              for sub in ${SUBMODULES}; do
+                  SUBMODULE=$sub make submodule-update
+                  if ! git diff --quiet "$sub"; then
+                      git commit "$sub" -m "\$ git submodule update --remote $sub"
+                  fi
+              done
+          - |
+              if [[ $(git rev-parse HEAD) != $(git rev-parse "${BITBUCKET_COMMIT}") ]]; then
+                  git push
+              fi
+
+    - step: &stepSyncTemplate
+        name: Sync Template
+        image: tweecore/pipeline-make:latest
+        <<: *default
+        script:
+          - SYNC_BRANCH="sync/template-$(date +%Y-%m-%d)"
+          - git remote add template ${TEMPLATE_URL}
+          - git fetch template ${TEMPLATE_BRANCH}
+          - git checkout -b "${SYNC_BRANCH}"
+          - 'git merge "template/${TEMPLATE_BRANCH}" --no-ff -m "chore: sync template"'
+          - git push -u origin "${SYNC_BRANCH}"
+          - |
+              echo ""
+              echo "=========================================================="
+              echo "Sync branch pushed: ${SYNC_BRANCH}"
+              echo ""
+              echo "Option A: merge via PR in Bitbucket UI"
+              echo "  https://bitbucket.org/${BITBUCKET_REPO_FULL_NAME}/pull-requests/new?source=${SYNC_BRANCH}&t=1"
+              echo ""
+              echo "Option B: merge via CLI:"
+              echo ""
+              echo "  git fetch origin"
+              echo "  git checkout ${TEMPLATE_BRANCH}"
+              echo "  git pull origin ${TEMPLATE_BRANCH}"
+              echo "  git merge --ff-only origin/${SYNC_BRANCH}"
+              echo "  git push origin ${TEMPLATE_BRANCH}"
+              echo "  git push origin --delete ${SYNC_BRANCH}"
+              echo "=========================================================="
+
+pipelines:
+  default:
+    - step: *stepFixAndCommit
+    - step: *stepRuffCheck
+    - step: *stepOdooSmokeTest
+  merge-queues:
+    main:
+      - step: *stepTerraformValidate
+      - step: *stepFixAndCommit
+      - step: *stepRuffCheck
+      - step: *stepOdooSmokeTest
+  custom:
+    deployment-production:
+      - step: *stepTerraformValidate
+      - step: *stepBuildAndPushImages
+      - stage:
+          name: Apply
+          deployment: production
+          trigger: manual
+          steps:
+            - step: *stepTerraformEnvironmentPlan
+            - step: *stepTerraformEnvironmentApply
+
+    deployment-test:
+      - step: *stepTerraformValidate
+      - step: *stepBuildAndPushImages
+      - stage:
+          name: Apply
+          deployment: test
+          trigger: manual
+          steps:
+            - step: *stepTerraformEnvironmentPlan
+            - step: *stepTerraformEnvironmentApply
+
+    deployment-dev:
+      - step: *stepTerraformValidate
+      - step: *stepBuildAndPushImages
+      - stage:
+          name: Apply
+          deployment: dev
+          trigger: manual
+          steps:
+            - step: *stepTerraformEnvironmentPlan
+            - step: *stepTerraformEnvironmentApply
+
+    tf-global:
+      - step: *stepTerraformValidate
+      - step: *stepTerraformGlobalPlan
+      - stage:
+          name: Apply
+          trigger: manual
+          steps:
+            - step: *stepTerraformGlobalApply
+
+    submodule-update:
+      - variables:
+          - name: SUBMODULES
+            default: odoo
+            allowed-values:
+              - odoo
+              - addons/community
+              - addons/enterprise
+      - step: *stepSubmoduleUpdate
+
+    submodule-update-all:
+      - variables:
+          - name: SUBMODULES
+            default: odoo addons/community addons/enterprise
+      - step: *stepSubmoduleUpdate
+
+    sync-template:
+      - variables:
+          - name: TEMPLATE_URL
+            default: git@bitbucket.org:kskagentur/odoo-template.git
+          - name: TEMPLATE_BRANCH
+            default: main
+      - step: *stepSyncTemplate
